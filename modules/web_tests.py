@@ -47,6 +47,20 @@ class RemoteWebTests(TestCase):
     def tearDown(self):
         self.override.disable(); self.server.shutdown(); self.server.server_close(); self.thread.join(); self.folder.cleanup()
 
+    def test_worker_health_badge(self):
+        self.assertEqual(self.client.get('/worker-health/').json()['online'], True)
+        self.assertIn('Checking worker', self.client.get('/', follow=True).content.decode())
+        with override_settings(VOICE_WORKER_URL='http://127.0.0.1:9'):  # nothing listens here
+            self.assertEqual(self.client.get('/worker-health/').json()['online'], False)
+
+    def test_worker_health_wrong_key_is_offline(self):
+        with override_settings(VOICE_WORKER_SECRET='incorrect-test-placeholder-secret-value'):
+            self.assertEqual(self.client.get('/worker-health/').json()['online'], False)
+
+    def test_worker_health_needs_login(self):
+        self.client.logout()
+        self.assertEqual(self.client.get('/worker-health/').status_code, 302)
+
     def post(self, action, **extra):
         data = dict(action=action,consent_ack='yes',text_input='Both outputs use this sentence.',language='English')
         data.update(extra)

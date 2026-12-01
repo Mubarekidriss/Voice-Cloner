@@ -224,6 +224,14 @@ class WorkerHandler(BaseHTTPRequestHandler):
             self.server.generation_lock.release()
 
     def do_GET(self):
+        # Health check for the website's status badge. Same key as /generate; no model load.
+        if self.path == '/health':
+            tokens = self.headers.get_all('X-Worker-Secret', [])
+            if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode('utf-8'), self.server.secret.encode('ascii')):
+                self.reply(401, {'error': 'Unauthorized.'})
+                return
+            self.reply(200, {'status': 'ok', 'busy': self.server.generation_lock.locked()})
+            return
         self.reply(405, {'error': 'Use POST /generate.'})
 
     do_OPTIONS = do_GET

@@ -28,14 +28,14 @@ if MODULES_DIR.is_dir() and str(MODULES_DIR) not in sys.path:
 
 from django.conf import settings
 from django.contrib import messages
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods
 
 from audio_validation import AudioValidationError, validate_audio
 from config import DEFAULT_SPEAKER, LANGUAGES
 from tts_engine import TTSEngineError
-from .remote_worker import RemoteService
+from .remote_worker import RemoteService, check_worker_health
 
 logger = logging.getLogger(__name__)
 
@@ -680,4 +680,15 @@ def audio_file(request, kind: str):
     response["X-Content-Type-Options"] = "nosniff"
     response["Pragma"] = "no-cache"
 
+    return response
+
+
+@login_required
+@require_http_methods(["GET"])
+def worker_health(request):
+    """JSON for the status badge: is the model computer reachable right now?"""
+    if settings.VOICE_INFERENCE_MODE != "remote":
+        return JsonResponse({"mode": "local", "online": True})
+    response = JsonResponse({"mode": "remote", "online": check_worker_health()})
+    response["Cache-Control"] = "no-store"
     return response

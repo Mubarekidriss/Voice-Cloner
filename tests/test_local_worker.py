@@ -143,6 +143,12 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request(headers={'Origin':'https://example.invalid'})[0],403)
         self.assertFalse(self.calls)
 
+    def test_health_requires_key_and_never_generates(self):
+        status,result=self.request(method='GET',path='/health')
+        self.assertEqual((status,result['status']),(200,'ok'))
+        self.assertEqual(self.request(method='GET',path='/health',headers={'X-Worker-Secret':'wrong'})[0],401)
+        self.assertFalse(self.calls)
+
     def test_wrong_route_and_methods(self):
         self.assertEqual(self.request(path='/other')[0],404)
         self.assertEqual(self.request(method='GET')[0],405)

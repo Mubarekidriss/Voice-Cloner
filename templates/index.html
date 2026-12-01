@@ -33,7 +33,11 @@
         <span>XTTS v2</span>
 
         {% if remote_mode %}
-          <span>Remote worker configured, availability checked on Generate</span>
+          <span class="status-divider">·</span>
+          <span id="worker-badge" class="worker-badge worker-checking" role="status" aria-live="polite"
+                data-url="{% url 'voice_cloner_worker_health' %}">
+            <span class="worker-dot"></span><span id="worker-badge-text">Checking worker…</span>
+          </span>
         {% elif model_loaded %}
           <span class="status-divider">·</span>
           <span>Device: <strong>{{ device }}</strong></span>
@@ -455,6 +459,33 @@
       stopButton.addEventListener("click", () => {
         if (recorder && recorder.state !== "inactive") recorder.stop();
       });
+    })();
+  </script>
+  <script>
+    (function () {
+      const badge = document.getElementById("worker-badge");
+      if (!badge) return;
+      const text = document.getElementById("worker-badge-text");
+      function show(state, label) {
+        badge.className = "worker-badge worker-" + state;
+        text.textContent = label;
+      }
+      async function poll() {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const response = await fetch(badge.dataset.url, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+          const data = await response.json();
+          if (data.online) show("online", "Worker Online");
+          else show("offline", "Worker Offline, model computer unreachable");
+        } catch (error) {
+          show("offline", "Worker Offline, model computer unreachable");
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      poll();
+      setInterval(poll, 15000);
     })();
   </script>
 </body>

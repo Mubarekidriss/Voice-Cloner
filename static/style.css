@@ -774,3 +774,9 @@ select:disabled {
 .consent-label { display: flex; gap: 0.6rem; align-items: flex-start; font-weight: 600; cursor: pointer; }
 .consent-label input { margin-top: 0.25rem; width: 1.1rem; height: 1.1rem; flex: none; }
 .button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.worker-badge { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+.worker-dot { width: 10px; height: 10px; border-radius: 50%; background: #c9ccd1; }
+.worker-online .worker-dot { background: #83e0ae; box-shadow: 0 0 0 3px rgba(131, 224, 174, .25); }
+.worker-offline .worker-dot { background: #ff7b7b; box-shadow: 0 0 0 3px rgba(255, 123, 123, .25); }
+.worker-checking .worker-dot { background: #f2d36b; }

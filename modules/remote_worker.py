@@ -90,3 +90,25 @@ class RemoteService:
             for path in paths:
                 Path(path).unlink(missing_ok=True)
             raise
+
+
+def check_worker_health(timeout=3):
+    """Return True only if the worker answers /health with 200 and the right JSON.
+
+    Never raises and never sends audio or text. Same URL and key rules as generation.
+    """
+    url = settings.VOICE_WORKER_URL
+    secret = settings.VOICE_WORKER_SECRET
+    parsed = urlsplit(url)
+    loopback = parsed.hostname in ('127.0.0.1', '::1', 'localhost')
+    if (parsed.scheme != 'https' and not (parsed.scheme == 'http' and loopback and settings.VOICE_WORKER_ALLOW_LOOPBACK)) or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('', '/') or not secret:
+        return False
+    request = Request(url.rstrip('/') + '/health', headers={'X-Worker-Secret': secret}, method='GET')
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
+            if response.status != 200 or response.headers.get_content_type() != 'application/json':
+                return False
+            payload = json.loads(response.read(4097))
+            return isinstance(payload, dict) and payload.get('status') == 'ok'
+    except (HTTPError, URLError, OSError, TimeoutError, ValueError):
+        return False
