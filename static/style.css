@@ -780,3 +780,94 @@ select:disabled {
 .worker-online .worker-dot { background: #83e0ae; box-shadow: 0 0 0 3px rgba(131, 224, 174, .25); }
 .worker-offline .worker-dot { background: #ff7b7b; box-shadow: 0 0 0 3px rgba(255, 123, 123, .25); }
 .worker-checking .worker-dot { background: #f2d36b; }
+
+/* Per-user local Worker Agent connection and queue status. */
+.worker-panel {
+  padding: clamp(20px, 3vw, 28px);
+}
+
+.worker-connect-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.pairing-code {
+  display: inline-block;
+  padding: 10px 13px;
+  border: 1px solid #bdcde2;
+  border-radius: 9px;
+  background: #f6f9fe;
+  color: #193e70;
+  font-size: 1rem;
+  font-weight: 800;
+  letter-spacing: .08em;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.worker-device-list {
+  display: grid;
+  gap: 9px;
+  margin-top: 15px;
+}
+
+.worker-device {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fbfdff;
+}
+
+.worker-device-meta {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: .78rem;
+}
+
+.online-text {
+  color: var(--green);
+  font-weight: 750;
+}
+
+.offline-text {
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.button-small {
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: .78rem;
+}
+
+.job-status {
+  margin-top: 15px;
+  padding: 14px 16px;
+  border: 1px solid #cbd9ed;
+  border-radius: 11px;
+  background: #f7faff;
+}
+
+.job-status p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: .86rem;
+}
+
+@media (max-width: 560px) {
+  .worker-device {
+    align-items: flex-start;
+  }
+
+  .worker-connect-row {
+    align-items: flex-start;
+  }
+}

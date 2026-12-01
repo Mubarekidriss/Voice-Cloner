@@ -13,12 +13,13 @@ import sys
 import uuid
 from pathlib import Path
 from threading import Lock
-
-from django.core.exceptions import ValidationError
-
+from datetime import timedelta
 import time
-from .security import consent_required
+
 from django.contrib.auth.decorators import login_required
+from django.utils import timezone
+
+from .security import consent_required
 
 # Supports either the project-root layout or the existing `modules/` layout.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -35,7 +36,7 @@ from django.views.decorators.http import require_http_methods
 from audio_validation import AudioValidationError, validate_audio
 from config import DEFAULT_SPEAKER, LANGUAGES
 from tts_engine import TTSEngineError
-from .remote_worker import RemoteService, check_worker_health
+from .models import GenerationJob, WorkerDevice
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +59,6 @@ def _get_tts_service():
     This assumes XTTSService() loads/validates its model in its constructor.
     If your implementation has an explicit load() call, call it here once.
     """
-    if settings.VOICE_INFERENCE_MODE == 'remote':
-        return RemoteService()
     from tts_engine import load_tts
     global _tts_service
     if _tts_service is None:
@@ -237,7 +236,12 @@ def _cleanup_expired_workspaces():
                 last_activity = workspace.stat().st_mtime
 
                 if last_activity < expiration_time:
-
+                    active_job = GenerationJob.objects.filter(
+                        workspace_id=workspace.name,
+                        status__in=(GenerationJob.Status.PENDING, GenerationJob.Status.PROCESSING),
+                    ).exists()
+                    if active_job:
+                        continue
                     shutil.rmtree(workspace)
 
             except OSError:
@@ -271,6 +275,18 @@ def _delete_named_files(workspace: Path, *names: str) -> None:
                 path.unlink()
         except OSError:
             logger.warning("Could not remove old Voice Cloner file: %s", path, exc_info=True)
+
+
+def _cancel_workspace_jobs(user, workspace_id: str, reason: str) -> None:
+    GenerationJob.objects.filter(
+        user=user,
+        workspace_id=workspace_id,
+        status__in=(GenerationJob.Status.PENDING, GenerationJob.Status.PROCESSING),
+    ).update(
+        status=GenerationJob.Status.CANCELLED,
+        lease_expires_at=None,
+        error_message=reason,
+    )
 
 
 def _save_uploaded_reference(request, uploaded_file) -> Path:
@@ -338,6 +354,12 @@ def _save_uploaded_reference(request, uploaded_file) -> Path:
 
         # Only replace the previous reference after validation succeeds.
         partial.replace(destination)
+        _cancel_workspace_jobs(
+            request.user,
+            workspace.name,
+            "Cancelled because the reference audio changed.",
+        )
+        request.session.pop("voice_cloner_active_job_id", None)
 
     except Exception:
 
@@ -422,6 +444,28 @@ def _render_home(request, *, service=None, service_error=None, status_message=No
     if selected_language not in LANGUAGES:
         selected_language = "English"
 
+    active_job = None
+    active_job_id = request.session.get("voice_cloner_active_job_id")
+    if active_job_id:
+        active_job = GenerationJob.objects.filter(
+            id=active_job_id, user=request.user
+        ).first()
+        if active_job and active_job.status in (
+            GenerationJob.Status.CANCELLED,
+            GenerationJob.Status.COMPLETED,
+        ):
+            request.session.pop("voice_cloner_active_job_id", None)
+            active_job = None
+
+    worker_devices = []
+    if settings.VOICE_INFERENCE_MODE == "remote":
+        now = timezone.now()
+        for worker in WorkerDevice.objects.filter(user=request.user, is_active=True):
+            worker_devices.append({
+                "device": worker,
+                "online": bool(worker.last_seen and worker.last_seen >= now - timedelta(seconds=90)),
+            })
+
     context = {
         "default_speaker": DEFAULT_SPEAKER,
         "languages": LANGUAGES,
@@ -429,7 +473,6 @@ def _render_home(request, *, service=None, service_error=None, status_message=No
         "available_languages": available_languages,
         "lang_loaded": sum(1 for code in LANGUAGES.values() if code in available_languages),
         "verified": verified,
-        "device": getattr(service, "device", "unavailable"),
         "service_error": service_error,
         "status_message": status_message,
         "text_input": request.session.get("voice_cloner_text", ""),
@@ -442,6 +485,8 @@ def _render_home(request, *, service=None, service_error=None, status_message=No
         "original_version": request.session.get("voice_cloner_reference_version", ""),
         "model_loaded": service is not None and settings.VOICE_INFERENCE_MODE != "remote",
         "remote_mode": settings.VOICE_INFERENCE_MODE == "remote",
+        "worker_devices": worker_devices,
+        "active_job": active_job,
         "configured_languages": set(LANGUAGES.values()),
         "device": getattr(service, "device", "not loaded yet"),
         "consent_acknowledged": (
@@ -464,8 +509,20 @@ def index(request):
 
     action = request.POST.get("action", "")
     if action == "clear":
+        active_job_id = request.session.get("voice_cloner_active_job_id")
+        if active_job_id:
+            GenerationJob.objects.filter(
+                id=active_job_id,
+                user=request.user,
+                status__in=(GenerationJob.Status.PENDING, GenerationJob.Status.PROCESSING),
+            ).update(
+                status=GenerationJob.Status.CANCELLED,
+                lease_expires_at=None,
+                error_message="Cancelled by the user.",
+            )
         try:
             workspace = _workspace_dir(request, create=False)
+            _cancel_workspace_jobs(request.user, workspace.name, "Cancelled by the user.")
             shutil.rmtree(workspace, ignore_errors=True)
         except Http404:
             pass
@@ -477,6 +534,7 @@ def index(request):
             "voice_cloner_text",
             "voice_cloner_language",
             "voice_cloner_consent_acknowledged",
+            "voice_cloner_active_job_id",
         ):
             request.session.pop(key, None)
         return redirect("voice_cloner_home")
@@ -508,6 +566,13 @@ def index(request):
                 messages.success(request, "Voice sample saved. Next, normalize it to WAV.")
 
         elif action == "normalize":
+            workspace = _workspace_dir(request)
+            _cancel_workspace_jobs(
+                request.user,
+                workspace.name,
+                "Cancelled because the reference audio was normalized again.",
+            )
+            request.session.pop("voice_cloner_active_job_id", None)
             original_path = _reference_path(request)
             if not original_path:
                 raise ValueError("Record or upload a voice sample first.")
@@ -535,7 +600,6 @@ def index(request):
             messages.success(request, "Audio normalized successfully. You can preview or download the WAV.")
 
         elif action == "generate":
-            _delete_named_files(_workspace_dir(request), "baseline.wav", "cloned.wav")
             original_path = _reference_path(request)
             if not original_path:
                 raise ValueError("Please record or upload a voice sample.")
@@ -553,19 +617,49 @@ def index(request):
             normalized_path = workspace / "normalized.wav"
             reference_path = normalized_path if normalized_path.is_file() else original_path
 
+            if settings.VOICE_INFERENCE_MODE == "remote":
+                # The website queues the job; the user's paired Agent retrieves it
+                # over HTTPS and performs all model inference on that computer.
+                if not normalized_path.is_file():
+                    conversion_temp = Path(normalize_audio(str(original_path)))
+                    try:
+                        shutil.copy2(conversion_temp, normalized_path)
+                        if os.name != "nt":
+                            os.chmod(normalized_path, 0o600)
+                    finally:
+                        conversion_temp.unlink(missing_ok=True)
+
+                workspace_id = workspace.name
+                _cancel_workspace_jobs(
+                    request.user,
+                    workspace_id,
+                    "Superseded by a newer generation request.",
+                )
+                # Cancel first so an older Worker Agent cannot finish into
+                # these shared session output filenames after they are cleared.
+                _delete_named_files(workspace, "baseline.wav", "cloned.wav")
+                job = GenerationJob.objects.create(
+                    user=request.user,
+                    workspace_id=workspace_id,
+                    text=text.strip(),
+                    language=language,
+                    consent_acknowledged_at=timezone.now(),
+                )
+                request.session["voice_cloner_active_job_id"] = str(job.id)
+                messages.success(
+                    request,
+                    "Generation queued. Keep your Worker Agent running; results will appear here when it finishes.",
+                )
+                return redirect("voice_cloner_home")
+
+            _delete_named_files(workspace, "baseline.wav", "cloned.wav")
             service = _get_tts_service()
             language_code = LANGUAGES[language]
-            if settings.VOICE_INFERENCE_MODE != "remote" and language_code not in service.available_languages:
+            if language_code not in service.available_languages:
                 raise ValueError(f"{language} is not available in the loaded XTTS model.")
 
-            # Remove older outputs first so a failed retry cannot leave stale
-            # audio visible as if it came from the newest text/reference.
-            _delete_named_files(workspace, "baseline.wav", "cloned.wav")
-            baseline_temp = clone_temp = conversion_temp = None
+            baseline_temp = clone_temp = None
             try:
-                if settings.VOICE_INFERENCE_MODE == "remote" and not normalized_path.is_file():
-                    conversion_temp = Path(normalize_audio(str(original_path)))
-                    reference_path = conversion_temp
                 with _generation_lock:
                     baseline_temp, clone_temp = service.generate_voices(
                         text.strip(), str(reference_path), language
@@ -576,8 +670,6 @@ def index(request):
                 _delete_named_files(workspace, "baseline.wav", "cloned.wav")
                 raise
             finally:
-                if conversion_temp:
-                    conversion_temp.unlink(missing_ok=True)
                 for candidate in (baseline_temp, clone_temp):
                     if candidate:
                         path = Path(candidate)
@@ -686,9 +778,14 @@ def audio_file(request, kind: str):
 @login_required
 @require_http_methods(["GET"])
 def worker_health(request):
-    """JSON for the status badge: is the model computer reachable right now?"""
+    """Return the status of this user's paired local Worker Agents."""
     if settings.VOICE_INFERENCE_MODE != "remote":
-        return JsonResponse({"mode": "local", "online": True})
-    response = JsonResponse({"mode": "remote", "online": check_worker_health()})
+        response = JsonResponse({"mode": "local", "online": True, "devices": []})
+    else:
+        now = timezone.now()
+        devices = WorkerDevice.objects.filter(user=request.user, is_active=True)
+        online = devices.filter(last_seen__gte=now - timedelta(seconds=90)).exists()
+        response = JsonResponse({"mode": "remote", "online": online})
     response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
     return response

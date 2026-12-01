@@ -17,9 +17,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # SECURITY AND ENVIRONMENT
 # ---------------------------------------------------------
 
-DEBUG = os.environ.get(
-    "DJANGO_DEBUG", "true"
-).lower() in {"true", "1", "yes"}
+# Render supplies this host variable for deployed web services. Keep local
+# development convenient, but make a Render deployment production-safe even
+# when DJANGO_DEBUG was accidentally omitted.
+RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+DEBUG_DEFAULT = "false" if RENDER_EXTERNAL_HOSTNAME else "true"
+DEBUG = os.environ.get("DJANGO_DEBUG", DEBUG_DEFAULT).lower() in {"true", "1", "yes"}
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY")
 
@@ -52,10 +55,6 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 
 # Render automatically supplies this hostname for deployed services.
-RENDER_EXTERNAL_HOSTNAME = os.environ.get(
-    "RENDER_EXTERNAL_HOSTNAME"
-)
-
 if RENDER_EXTERNAL_HOSTNAME:
 
     if RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
@@ -135,6 +134,12 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 
 if DATABASE_URL:
 
+    if not DEBUG and not DATABASE_URL.lower().startswith(("postgres://", "postgresql://")):
+        raise ImproperlyConfigured(
+            "DATABASE_URL must use PostgreSQL in production so worker registration "
+            "and concurrent job claims use a durable, row-locking database."
+        )
+
     # Production database, such as Render PostgreSQL.
     DATABASES = {
         "default": dj_database_url.parse(
@@ -145,8 +150,13 @@ if DATABASE_URL:
     }
 
 else:
+    if not DEBUG:
+        raise ImproperlyConfigured(
+            "DATABASE_URL must point to a persistent PostgreSQL database in production. "
+            "The Worker Agent registry and generation queue cannot use an ephemeral SQLite database."
+        )
 
-    # Local development database.
+    # Local development and tests use SQLite.
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
@@ -241,7 +251,7 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 2 * 1024 * 1024
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 4 * 1024 * 1024
 
-DATA_UPLOAD_MAX_NUMBER_FILES = 1
+DATA_UPLOAD_MAX_NUMBER_FILES = 2
 
 FILE_UPLOAD_HANDLERS = [
     "modules.security.MaxAudioSizeUploadHandler",
@@ -254,7 +264,7 @@ FILE_UPLOAD_HANDLERS = [
 # PRIVATE AUDIO STORAGE
 # ---------------------------------------------------------
 
-PRIVATE_AUDIO_ROOT = BASE_DIR / "runtime_audio_private"
+PRIVATE_AUDIO_ROOT = Path(os.environ.get("PRIVATE_AUDIO_ROOT", str(BASE_DIR / "runtime_audio_private"))).expanduser()
 
 AUDIO_RETENTION_SECONDS = 60 * 60
 
@@ -328,13 +338,16 @@ if not DEBUG:
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# FP11: web process can call an authorized external model worker.
-VOICE_INFERENCE_MODE = os.environ.get("VOICE_INFERENCE_MODE", "local").lower()
+# Hosted deployments use the per-user Worker Agent queue by default. Local
+# development remains local unless VOICE_INFERENCE_MODE=remote is requested.
+VOICE_INFERENCE_MODE = os.environ.get(
+    "VOICE_INFERENCE_MODE", "local" if DEBUG else "remote"
+).lower()
 if VOICE_INFERENCE_MODE not in {"local", "remote"}:
     raise ImproperlyConfigured("VOICE_INFERENCE_MODE must be local or remote.")
-VOICE_WORKER_URL = os.environ.get("VOICE_WORKER_URL", "")
-VOICE_WORKER_SECRET = os.environ.get("VOICE_WORKER_SECRET", "")
-VOICE_WORKER_TIMEOUT = int(os.environ.get("VOICE_WORKER_TIMEOUT", "180"))
-if not 1 <= VOICE_WORKER_TIMEOUT <= 600:
-    raise ImproperlyConfigured("VOICE_WORKER_TIMEOUT must be 1 to 600 seconds.")
-VOICE_WORKER_ALLOW_LOOPBACK = DEBUG and os.environ.get("VOICE_WORKER_ALLOW_LOOPBACK", "false").lower() == "true"
+
+# The Agent refreshes this lease while it is generating. If its computer stops
+# heartbeating, another paired device can reclaim the job after this interval.
+VOICE_WORKER_JOB_LEASE_SECONDS = int(os.environ.get("VOICE_WORKER_JOB_LEASE_SECONDS", "90"))
+if not 45 <= VOICE_WORKER_JOB_LEASE_SECONDS <= 3600:
+    raise ImproperlyConfigured("VOICE_WORKER_JOB_LEASE_SECONDS must be 45 to 3600 seconds.")

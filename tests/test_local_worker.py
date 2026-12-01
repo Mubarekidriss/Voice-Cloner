@@ -1,192 +1,200 @@
-"""FP11 contract tests: synthetic PCM and fake generation only, no XTTS download."""
+"""Worker Agent tests use fake website responses and synthetic audio only."""
 import array
 import base64
-from http.client import HTTPConnection
-import io
-import json
+from email.message import Message
 from pathlib import Path
-import sys
-import threading
-import unittest
-from unittest.mock import patch
-from types import ModuleType
-import tempfile
+import json
+import uuid
 import wave
+from urllib.error import HTTPError
 
+import pytest
+
+import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import local_worker as worker
-
-# Deliberately public test-only string, never a deployment credential.
-TEST_TOKEN = 'test-only-placeholder-not-a-real-secret'
+import local_worker
 
 
-def wav(seconds=7):
+def wav(seconds=7, level=2000):
+    import io
     output = io.BytesIO()
-    with wave.open(output, 'wb') as audio:
+    with wave.open(output, "wb") as audio:
         audio.setnchannels(1)
         audio.setsampwidth(2)
-        audio.setframerate(8000)
-        audio.writeframes(array.array('h', [2000, -2000] * (8000 * seconds // 2)).tobytes())
+        audio.setframerate(22050)
+        audio.writeframes(array.array("h", [level, -level] * (22050 * seconds // 2)).tobytes())
     return output.getvalue()
 
 
-def payload(**updates):
-    value = {'text': '  Hello  ', 'language': 'en', 'consent': True,
-             'reference_wav_base64': base64.b64encode(wav()).decode()}
-    value.update(updates)
-    return value
+class FakeResponse:
+    status = 200
+
+    def __init__(self, payload):
+        self.data = json.dumps(payload).encode()
+        self.headers = Message()
+        self.headers["Content-Type"] = "application/json"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, amount=-1):
+        if amount is None or amount < 0:
+            return self.data
+        data, self.data = self.data[:amount], self.data[amount:]
+        return data
 
 
-class ValidationTests(unittest.TestCase):
-    def test_supported_language_and_trim(self):
-        text, language, audio = worker.decode_request(json.dumps(payload()).encode())
-        self.assertEqual((text, language), ('Hello', 'English'))
-        self.assertEqual(audio, wav())
+class FakeService:
+    device = "cpu"
 
-    def test_invalid_payloads(self):
-        invalid = [b'[]', b'null', b'{', b'\xff', b'{}', b'{"text":"a","text":"b"}']
-        for update in ({'consent': False}, {'consent': 1}, {'text': ''}, {'text': ' '},
-                       {'text': 'a'*2001}, {'text': 'a\x00'}, {'language': 'xx'},
-                       {'language': []}, {'reference_wav_base64': '!!!'},
-                       {'reference_wav_base64': ''}, {'extra': True}):
-            invalid.append(json.dumps(payload(**update)).encode())
-        for item in invalid:
-            with self.subTest(item=item[:40]), self.assertRaises(worker.RequestError):
-                worker.decode_request(item)
+    def __init__(self, output_dir):
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.closed = False
+        self.calls = []
 
-    def test_invalid_wavs(self):
-        for audio in (b'bad', wav(1), wav(31), wav()[:-20]):
-            with self.subTest(length=len(audio)), self.assertRaises(worker.RequestError):
-                worker.decode_request(json.dumps(payload(reference_wav_base64=base64.b64encode(audio).decode())).encode())
+    def generate_voices(self, text, reference_audio, language):
+        self.calls.append((text, reference_audio, language))
+        baseline = self.output_dir / "baseline.wav"
+        clone = self.output_dir / "clone.wav"
+        baseline.write_bytes(wav(1, 1000))
+        clone.write_bytes(wav(2, 3000))
+        return str(baseline), str(clone)
 
-    def test_bind_and_secret_fail_closed(self):
-        for address, token in [(('0.0.0.0',0), TEST_TOKEN), (('127.0.0.1',0), ''),
-                               (('127.0.0.1',0), 'short')]:
-            with self.assertRaises(ValueError):
-                worker.WorkerServer(address, token)
-
-    def test_no_heavy_imports_for_help_or_module(self):
-        import subprocess
-        code = 'import sys,local_worker; assert not any(x in sys.modules for x in ("torch","TTS","django"))'
-        subprocess.run([sys.executable,'-c',code],check=True,cwd=Path(worker.__file__).parent)
-        result = subprocess.run([sys.executable,worker.__file__,'--help'],capture_output=True,text=True)
-        self.assertEqual(result.returncode,0)
-        self.assertIn('--device',result.stdout)
+    def close(self):
+        self.closed = True
 
 
+class FakeOpener:
+    def __init__(self, job, *, unauthorized_claim=False):
+        self.job = job
+        self.unauthorized_claim = unauthorized_claim
+        self.calls = []
+        self.completed_body = None
 
-class CleanupTests(unittest.TestCase):
-    def run_fake_helper(self, fail=False):
-        fake = ModuleType('local_inference')
-        touched=[]
-        def run(args):
-            touched.append(args.reference.parent)
-            self.assertTrue(args.reference.is_file())
-            if fail:
-                raise RuntimeError('simulated failure')
-            dest=args.output_dir/'run_test'
-            dest.mkdir(parents=True)
-            for name in ('baseline.wav','clone.wav'):
-                (dest/name).write_bytes(wav(1))
-            return dest
-        fake.run=run
-        with patch.dict(sys.modules, {'local_inference':fake}):
-            if fail:
-                with self.assertRaises(RuntimeError):worker.generate_pair('hi','English',wav(),'cpu')
-            else:
-                pair=worker.generate_pair('hi','English',wav(),'cpu')
-                self.assertEqual(pair,(wav(1),wav(1)))
-        self.assertTrue(touched)
-        self.assertFalse(touched[0].exists())
-
-    def test_success_removes_input_and_outputs(self):self.run_fake_helper()
-    def test_failure_removes_input_and_outputs(self):self.run_fake_helper(fail=True)
+    def open(self, request, timeout=30):
+        path = request.full_url.split(".invalid", 1)[-1]
+        self.calls.append((request.get_method(), path, dict(request.header_items())))
+        if path == "/api/worker/pair/":
+            return FakeResponse({"worker_id": str(uuid.uuid4()), "access_token": "a" * 64})
+        if path == "/api/worker/jobs/claim/":
+            if self.unauthorized_claim:
+                raise HTTPError(request.full_url, 401, "Unauthorized", Message(), None)
+            return FakeResponse({"job": self.job})
+        if path.endswith("/complete/"):
+            self.completed_body = request.data
+            return FakeResponse({"ok": True})
+        if path.endswith("/fail/") or path == "/api/worker/heartbeat/":
+            return FakeResponse({"ok": True})
+        raise AssertionError(f"Unexpected endpoint: {path}")
 
 
-class HTTPTests(unittest.TestCase):
-    def setUp(self):
-        self.calls=[]
-        def fake(*args):
-            self.calls.append(args)
-            return wav(1),wav(1)
-        self.server=worker.WorkerServer(('127.0.0.1',0),TEST_TOKEN,runner=fake)
-        self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
-        self.thread.start()
-
-    def tearDown(self):
-        self.server.shutdown();self.server.server_close();self.thread.join()
-
-    def request(self, body=None, headers=None, method='POST', path='/generate'):
-        connection=HTTPConnection('127.0.0.1',self.server.server_port,timeout=5)
-        data=json.dumps(payload()).encode() if body is None else body
-        fields={'Content-Type':'application/json','X-Worker-Secret':TEST_TOKEN}
-        if headers: fields.update(headers)
-        connection.request(method,path,body=data,headers=fields)
-        response=connection.getresponse()
-        status=response.status;result=json.loads(response.read())
-        self.assertEqual(response.getheader('Cache-Control'),'no-store')
-        connection.close()
-        return status,result
-
-    def test_loopback_round_trip(self):
-        status,result=self.request()
-        self.assertEqual(status,200)
-        self.assertEqual(set(result),{'baseline_wav_base64','clone_wav_base64'})
-        worker.check_wav(base64.b64decode(result['clone_wav_base64']))
-        self.assertEqual(self.calls[0][:2],('Hello','English'))
-
-    def test_unauthorized_never_runs(self):
-        self.assertEqual(self.request(headers={'X-Worker-Secret':'wrong'})[0],401)
-        self.assertFalse(self.calls)
-
-    def test_cross_origin_rejected(self):
-        self.assertEqual(self.request(headers={'Origin':'https://example.invalid'})[0],403)
-        self.assertFalse(self.calls)
-
-    def test_health_requires_key_and_never_generates(self):
-        status,result=self.request(method='GET',path='/health')
-        self.assertEqual((status,result['status']),(200,'ok'))
-        self.assertEqual(self.request(method='GET',path='/health',headers={'X-Worker-Secret':'wrong'})[0],401)
-        self.assertFalse(self.calls)
-
-    def test_wrong_route_and_methods(self):
-        self.assertEqual(self.request(path='/other')[0],404)
-        self.assertEqual(self.request(method='GET')[0],405)
-        self.assertEqual(self.request(method='OPTIONS')[0],405)
-
-    def test_body_headers(self):
-        for headers,status in [({'Content-Type':'text/plain'},415),
-                               ({'Content-Length':str(worker.MAX_BODY+1)},413),
-                               ({'Transfer-Encoding':'chunked'},411),
-                               ({'Content-Length':'invalid'},411), ({'Content-Length':'9'*5000},411)]:
-            with self.subTest(headers=headers): self.assertEqual(self.request(headers=headers)[0],status)
-        self.assertFalse(self.calls)
-
-    def test_bad_request_then_valid_lock_released(self):
-        self.assertEqual(self.request(body=b'{}')[0],400)
-        self.assertEqual(self.request()[0],200)
-
-    def test_busy_rejected(self):
-        self.server.generation_lock.acquire()
-        try: self.assertEqual(self.request()[0],503)
-        finally: self.server.generation_lock.release()
-        self.assertFalse(self.calls)
-
-    def test_exception_is_private(self):
-        def fail(*args):raise RuntimeError('private-path-and-secret-details')
-        self.server.runner=fail
-        status,result=self.request()
-        self.assertEqual(status,500)
-        self.assertNotIn('private-path',json.dumps(result))
-        self.assertFalse(self.server.generation_lock.locked())
-
-    def test_invalid_output_rejected(self):
-        self.server.runner=lambda *args:(b'not audio',wav(1))
-        self.assertEqual(self.request()[0],400)
-
-    def test_output_size_limit(self):
-        with patch.object(worker,'MAX_OUTPUT',3):
-            self.assertEqual(self.request()[0],400)
+def test_validate_server_url_requires_https_except_loopback():
+    assert local_worker.validate_server_url("https://example.invalid/") == "https://example.invalid"
+    assert local_worker.validate_server_url("http://127.0.0.1:8000") == "http://127.0.0.1:8000"
+    for invalid in (
+        "http://example.invalid",
+        "https://user:pass@example.invalid",
+        "https://example.invalid/path",
+        "https://example.invalid/?token=bad",
+        "file:///tmp/voice-cloner",
+    ):
+        with pytest.raises(local_worker.WorkerAgentError):
+            local_worker.validate_server_url(invalid)
 
 
-if __name__=='__main__':unittest.main()
+def test_worker_agent_pairs_polls_generates_and_uploads(tmp_path):
+    job = {
+        "id": str(uuid.uuid4()),
+        "text": "Test the local Worker Agent.",
+        "language": "English",
+        "consent": True,
+        "reference_wav_base64": base64.b64encode(wav()).decode("ascii"),
+    }
+    opener = FakeOpener(job)
+    service = FakeService(tmp_path / "model-output")
+    agent = local_worker.WorkerAgent(
+        server_url="https://voice-cloner.invalid",
+        pairing_code="pairing-code-that-is-long-enough",
+        config_dir=tmp_path / "config",
+        opener=opener,
+        inference_loader=lambda device: service,
+    )
+
+    assert agent.run_forever(once=True) == 0
+    assert service.calls and service.calls[0][0] == "Test the local Worker Agent."
+    assert service.calls[0][2] == "English"
+    assert service.closed
+    assert (tmp_path / "config" / "worker.json").is_file()
+    saved = json.loads((tmp_path / "config" / "worker.json").read_text())
+    assert saved["server_url"] == "https://voice-cloner.invalid"
+    assert saved["access_token"] == "a" * 64
+    assert opener.completed_body is not None
+    assert b'filename="baseline.wav"' in opener.completed_body
+    assert b'filename="clone.wav"' in opener.completed_body
+    assert any(path == "/api/worker/jobs/claim/" for _, path, _ in opener.calls)
+    assert any(path.endswith("/complete/") for _, path, _ in opener.calls)
+
+
+def test_worker_agent_reuses_saved_device_registration(tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    worker_id = str(uuid.uuid4())
+    (config / "worker.json").write_text(json.dumps({
+        "server_url": "https://voice-cloner.invalid",
+        "worker_id": worker_id,
+        "access_token": "b" * 64,
+    }))
+    agent = local_worker.WorkerAgent(
+        config_dir=config,
+        opener=FakeOpener({"job": None}),
+    )
+    agent.prepare()
+    assert agent.worker_id == worker_id
+    assert agent.access_token == "b" * 64
+
+
+def test_revoked_worker_token_is_removed(tmp_path):
+    opener = FakeOpener({"job": None}, unauthorized_claim=True)
+    agent = local_worker.WorkerAgent(
+        server_url="https://voice-cloner.invalid",
+        pairing_code="pairing-code-that-is-long-enough",
+        config_dir=tmp_path / "config",
+        opener=opener,
+    )
+    assert agent.run_forever(once=True) == 2
+    assert not (tmp_path / "config" / "worker.json").exists()
+
+
+def test_multipart_body_has_two_wav_fields():
+    body, content_type = local_worker._multipart_body({
+        "baseline_wav": ("baseline.wav", b"base", "audio/wav"),
+        "clone_wav": ("clone.wav", b"clone", "audio/wav"),
+    })
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert b'name="baseline_wav"; filename="baseline.wav"' in body
+    assert b'name="clone_wav"; filename="clone.wav"' in body
+    assert body.endswith(b"--" + content_type.split("boundary=", 1)[1].encode() + b"--\r\n")
+
+
+def test_invalid_or_unconsented_job_is_reported_to_the_server(tmp_path):
+    bad_job = {
+        "id": str(uuid.uuid4()),
+        "text": "No consent",
+        "language": "English",
+        "consent": False,
+        "reference_wav_base64": base64.b64encode(wav()).decode(),
+    }
+    opener = FakeOpener(bad_job)
+    agent = local_worker.WorkerAgent(
+        server_url="https://voice-cloner.invalid",
+        config_dir=tmp_path / "config",
+        opener=opener,
+    )
+    agent.server_url = "https://voice-cloner.invalid"
+    agent.access_token = "a" * 64
+    agent._process_job(bad_job)
+    assert any(path.endswith("/fail/") for _, path, _ in opener.calls)

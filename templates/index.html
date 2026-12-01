@@ -102,6 +102,43 @@
       </div>
     {% endif %}
 
+    {% if remote_mode %}
+      <section class="worker-panel panel" id="local-worker"
+               data-status-url="{% url 'voice_cloner_worker_status' %}">
+        <div class="panel-heading compact-heading">
+          <div>
+            <p class="eyebrow">Local compute</p>
+            <h2>Connect your Worker Agent</h2>
+            <p class="section-description">Install the Worker Agent for your operating system, generate a pairing code below, and paste it into the Agent when it starts. The Agent connects outward over HTTPS; no tunnel, port forwarding, or redeployment is required.</p>
+          </div>
+          <span class="count-pill">Your devices only</span>
+        </div>
+        <div class="worker-connect-row">
+          <button type="button" id="pair-worker-button" class="button button-primary"
+                  data-url="{% url 'voice_cloner_pairing_code' %}">Generate pairing code</button>
+          <code id="pairing-code" class="pairing-code" hidden></code>
+          <span id="pairing-status" class="field-help" role="status" aria-live="polite"></span>
+        </div>
+        <p class="field-help">The code expires after five minutes and can be used once. Your Agent saves a separate device credential under your operating-system user account.</p>
+        <div class="worker-device-list" id="worker-device-list">
+          {% for item in worker_devices %}
+            <div class="worker-device" data-device-id="{{ item.device.id }}">
+              <div>
+                <strong>{{ item.device.name }}</strong>
+                <span class="worker-device-meta">{{ item.device.platform }} · <span class="device-online-status {% if item.online %}online-text{% else %}offline-text{% endif %}">{% if item.online %}Online{% else %}Offline{% endif %}</span></span>
+              </div>
+              <form method="post" action="{% url 'voice_cloner_revoke_worker' item.device.id %}">
+                {% csrf_token %}
+                <button type="submit" class="button button-ghost button-small">Revoke</button>
+              </form>
+            </div>
+          {% empty %}
+            <p class="empty-hint">No computers have been paired with this account yet.</p>
+          {% endfor %}
+        </div>
+      </section>
+    {% endif %}
+
     <section class="language-panel panel">
       <div class="panel-heading compact-heading">
         <div>
@@ -155,7 +192,7 @@
             >
             <span>I confirm that the voice sample is my own voice, or that the speaker gave me permission to clone it. I will not use this tool to impersonate, deceive or harm anyone.</span>
           </label>
-          <p class="field-help">Uploads and outputs are stored in private website session folders. In remote mode, your sample and text are sent to the configured model computer and both generated files return to the website. Only use this mode when you trust that host and the speaker permits this transfer. Clear all removes this session folder; inactive folders are cleaned on later app access after one hour. Restarts may remove audio sooner. Worker temporary files are deleted after each request on a best-effort basis. See RESPONSIBLE_USE.md for model licensing and limits.</p>
+          <p class="field-help">Uploads and outputs are stored in a private website session folder. In hosted mode, your sample and text are sent over HTTPS to a Worker Agent paired with your account; generation runs on that computer and the WAV results return to this website. Clear all removes this session's audio and cancels its active job. Inactive folders are cleaned on later app access after one hour. A website restart may remove temporary audio unless persistent storage is configured. See RESPONSIBLE_USE.md for model licensing and limits.</p>
         </div>
         <div class="panel-heading">
           <div class="step-number">01</div>
@@ -275,6 +312,20 @@
           <div><strong>Ready to compare?</strong><p>Generate baseline and reference-voice speech for the text above.</p></div>
           <button type="submit" name="action" value="generate" id="generate-button" class="button button-primary button-large" disabled title="Confirm the consent statement above to enable generation">Generate speech</button>
         </div>
+
+        {% if remote_mode and active_job %}
+          <div id="generation-job-status" class="job-status" data-status="{{ active_job.status }}"
+               data-url="{% url 'voice_cloner_job_status' active_job.id %}">
+            <strong>Generation status</strong>
+            <p id="generation-job-message" role="status" aria-live="polite">
+              {% if active_job.status == "pending" %}Waiting for your Worker Agent to claim this job…
+              {% elif active_job.status == "processing" %}Your Worker Agent is generating both audio files…
+              {% elif active_job.status == "failed" %}{{ active_job.error_message }}
+              {% elif active_job.status == "completed" %}Generation completed. Your audio is ready below.
+              {% else %}{{ active_job.status|title }}{% endif %}
+            </p>
+          </div>
+        {% endif %}
 
         {% if has_baseline or has_cloned %}
           <div class="audio-grid">
@@ -459,6 +510,103 @@
       stopButton.addEventListener("click", () => {
         if (recorder && recorder.state !== "inactive") recorder.stop();
       });
+    })();
+  </script>
+  <script>
+    (() => {
+      const button = document.getElementById("pair-worker-button");
+      if (button) {
+        const codeOutput = document.getElementById("pairing-code");
+        const status = document.getElementById("pairing-status");
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          codeOutput.hidden = true;
+          status.textContent = "Creating a one-time pairing code…";
+          try {
+            const csrf = document.querySelector('#voice-form [name="csrfmiddlewaretoken"]')?.value;
+            const response = await fetch(button.dataset.url, {
+              method: "POST",
+              cache: "no-store",
+              credentials: "same-origin",
+              headers: { "X-CSRFToken": csrf, "Accept": "application/json" }
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "Could not create a pairing code.");
+            codeOutput.textContent = data.code;
+            codeOutput.hidden = false;
+            status.textContent = `Expires in ${Math.floor(data.expires_in / 60)} minutes. Paste this code into the Worker Agent.`;
+          } catch (error) {
+            status.textContent = error.message || "Could not create a pairing code. Refresh and try again.";
+          } finally {
+            button.disabled = false;
+          }
+        });
+      }
+
+      const workerPanel = document.getElementById("local-worker");
+      const deviceList = document.getElementById("worker-device-list");
+      if (workerPanel && deviceList) {
+        async function refreshDevices() {
+          try {
+            const response = await fetch(workerPanel.dataset.statusUrl, {
+              cache: "no-store",
+              credentials: "same-origin"
+            });
+            if (!response.ok) return;
+            const data = await response.json();
+            const current = deviceList.querySelectorAll(".worker-device");
+            if (current.length !== data.devices.length) {
+              window.location.reload();
+              return;
+            }
+            data.devices.forEach((device) => {
+              const card = deviceList.querySelector(`[data-device-id="${device.id}"]`);
+              const state = card?.querySelector(".device-online-status");
+              if (!state) return;
+              state.textContent = device.online ? "Online" : "Offline";
+              state.className = "device-online-status " + (device.online ? "online-text" : "offline-text");
+            });
+          } catch (error) {
+            // A missed status refresh should not interrupt generation or pairing.
+          }
+        }
+        refreshDevices();
+        window.setInterval(refreshDevices, 15000);
+      }
+
+      const jobStatus = document.getElementById("generation-job-status");
+      if (!jobStatus) return;
+      const message = document.getElementById("generation-job-message");
+      const labels = {
+        pending: "Waiting for your Worker Agent to claim this job…",
+        processing: "Your Worker Agent is generating both audio files…",
+        failed: "Generation failed. Review the message below and check the Worker Agent console.",
+        completed: "Generation completed. Loading your audio…"
+      };
+      let refreshing = false;
+      async function pollJob() {
+        try {
+          const response = await fetch(jobStatus.dataset.url, {
+            cache: "no-store",
+            credentials: "same-origin"
+          });
+          if (!response.ok) throw new Error("Could not retrieve job status.");
+          const data = await response.json();
+          jobStatus.dataset.status = data.status;
+          message.textContent = data.status === "failed" && data.error ? data.error : (labels[data.status] || data.status);
+          if (data.status === "completed" && !refreshing) {
+            refreshing = true;
+            window.location.reload();
+          }
+          if (data.status === "failed" || data.status === "cancelled" || data.status === "completed") {
+            window.clearInterval(timer);
+          }
+        } catch (error) {
+          message.textContent = "Temporarily unable to check the job. This page will retry.";
+        }
+      }
+      const timer = window.setInterval(pollJob, 4000);
+      pollJob();
     })();
   </script>
   <script>
