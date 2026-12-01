@@ -125,7 +125,13 @@
             <div class="worker-device" data-device-id="{{ item.device.id }}">
               <div>
                 <strong>{{ item.device.name }}</strong>
-                <span class="worker-device-meta">{{ item.device.platform }} · <span class="device-online-status {% if item.online %}online-text{% else %}offline-text{% endif %}">{% if item.online %}Online{% else %}Offline{% endif %}</span></span>
+                <span class="worker-device-meta">
+                  Website account: <strong>{{ request.user.get_username }}</strong>
+                  · {{ item.device.platform }}
+                  · <span class="device-online-status {% if item.online %}online-text{% else %}offline-text{% endif %}">
+                      {% if item.online %}Online{% else %}Offline{% endif %}
+                  </span>
+              </span>
               </div>
               <form method="post" action="{% url 'voice_cloner_revoke_worker' item.device.id %}">
                 {% csrf_token %}
